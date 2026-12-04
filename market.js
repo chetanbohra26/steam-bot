@@ -138,43 +138,57 @@ async function submitBuyOrder(body, headers) {
 	return { statusCode, result: JSON.parse(responseBody) };
 }
 
-// Fetches the "My listings" page (which server-renders both sell listings and buy
-// orders) and parses out every active buy order's id, item name, and currently-bid
-// price from the mybuyorder_<id> rows in its HTML — this is the live source of truth
-// for what's active on Steam, independent of (and able to catch drift from) local
-// tracking files like placedOrders.json/orderBids.json.
+// Lists every active buy order's id, item name, and currently-bid price straight from Steam
+// — the live source of truth for what's active, independent of (and able to catch drift from)
+// local tracking files like placedOrders.json/orderBids.json. Steam's market is now a React
+// app whose pages load data through GET /market/actions?q=<Action>&qp=<JSON args>, sent with
+// the `x-valve-request-type: queryAction` header; QueryMyBuyOrders(start, count, getAllData)
+// replaced the old /market/mylistings JSON (now a 404). With getAllData=false it returns the
+// total but an empty list, so it must be true. Pages are fetched until bMore is false.
+const INR_CURRENCY_ID = 24;
+// Steam accepts count 50 only for the first page (start 0); later pages must ask for 25
+// (anything else returns eResult 8), same as the market page itself does.
+const BUY_ORDERS_FIRST_PAGE_SIZE = 50;
+const BUY_ORDERS_NEXT_PAGE_SIZE = 25;
+
 async function getMyBuyOrders() {
 	const { cookieString } = getSession();
-	const { body } = await httpsRequest({
-		hostname: 'steamcommunity.com',
-		path: '/market/mylistings?count=100',
-		method: 'GET',
-		headers: {
-			...BROWSER_HEADERS,
-			'Cookie': cookieString,
-			'X-Requested-With': 'XMLHttpRequest',
-			'Referer': 'https://steamcommunity.com/market/',
-		},
-	});
-	const data = JSON.parse(body);
-	const html = data.results_html || '';
-
 	const orders = [];
 	const seen = new Set();
-	for (const row of html.split('market_listing_row market_recent_listing_row').slice(1)) {
-		const idMatch = /id="mybuyorder_(\d+)"/.exec(row);
-		// Steam omits the decimal point for whole-rupee prices (e.g. "₹ 33" not "₹ 33.00").
-		const priceMatch = /₹\s*([\d,]+(?:\.\d+)?)/.exec(row);
-		const nameMatch = /class="market_listing_item_name_link"[^>]*>([^<]+)</.exec(row);
-		if (!idMatch || !priceMatch || !nameMatch || seen.has(idMatch[1])) continue;
-		seen.add(idMatch[1]);
-		orders.push({
-			id: idMatch[1],
-			name: nameMatch[1].trim(),
-			bidPaise: Math.round(parseFloat(priceMatch[1].replace(/,/g, '')) * 100),
+
+	for (let start = 0, count = BUY_ORDERS_FIRST_PAGE_SIZE; ; start += count, count = BUY_ORDERS_NEXT_PAGE_SIZE) {
+		const qp = JSON.stringify([start, count, true]);
+		const { statusCode, body } = await httpsRequest({
+			hostname: 'steamcommunity.com',
+			path: `/market/actions?q=QueryMyBuyOrders&qp=${encodeURIComponent(qp)}`,
+			method: 'GET',
+			headers: {
+				...BROWSER_HEADERS,
+				'Cookie': cookieString,
+				'x-valve-request-type': 'queryAction',
+				'Referer': 'https://steamcommunity.com/market/buyorders',
+			},
 		});
+		let data;
+		try {
+			data = JSON.parse(body).data;
+		} catch {
+			throw new Error(`QueryMyBuyOrders returned a non-JSON response (HTTP ${statusCode}) — session expired or Steam changed the endpoint`);
+		}
+		if (!data || data.eResult !== 1 || !Array.isArray(data.rgBuyOrders)) {
+			throw new Error(`QueryMyBuyOrders failed (HTTP ${statusCode}, eResult ${data && data.eResult})`);
+		}
+
+		for (const { order } of data.rgBuyOrders) {
+			const id = String(order.buy_orderid);
+			if (seen.has(id) || order.wallet_currency !== INR_CURRENCY_ID) continue;
+			seen.add(id);
+			orders.push({ id, name: order.hash_name, bidPaise: order.price });
+		}
+
+		if (!data.bMore || data.rgBuyOrders.length === 0) return orders;
+		await new Promise((resolve) => setTimeout(resolve, 1000));
 	}
-	return orders;
 }
 
 async function getMyBuyOrderIds() {
