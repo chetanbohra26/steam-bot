@@ -144,19 +144,25 @@ async function submitBuyOrder(body, headers) {
 // app whose pages load data through GET /market/actions?q=<Action>&qp=<JSON args>, sent with
 // the `x-valve-request-type: queryAction` header; QueryMyBuyOrders(start, count, getAllData)
 // replaced the old /market/mylistings JSON (now a 404). With getAllData=false it returns the
-// total but an empty list, so it must be true. Pages are fetched until bMore is false.
+// total but an empty list, so it must be true. Pages are fetched until the reported total
+// (or bMore=false in the older response shape) is reached, and a short count is an error.
 const INR_CURRENCY_ID = 24;
-// Steam accepts count 50 only for the first page (start 0); later pages must ask for 25
-// (anything else returns eResult 8), same as the market page itself does.
-const BUY_ORDERS_FIRST_PAGE_SIZE = 50;
-const BUY_ORDERS_NEXT_PAGE_SIZE = 25;
+// Page size rules have changed under us once: on 2026-12-04 Steam took count 50 only for the
+// first page and 25 after it (anything else returned eResult 8); on 2026-12-09 it was the
+// opposite, 50 anywhere and 25 rejected after the first page. Ask for 50 and, if Steam
+// rejects it on a later page, drop to 25 and retry that page.
+const BUY_ORDERS_PAGE_SIZE = 50;
+const BUY_ORDERS_FALLBACK_PAGE_SIZE = 25;
 
 async function getMyBuyOrders() {
 	const { cookieString } = getSession();
 	const orders = [];
 	const seen = new Set();
+	let fetched = 0;
+	let count = BUY_ORDERS_PAGE_SIZE;
 
-	for (let start = 0, count = BUY_ORDERS_FIRST_PAGE_SIZE; ; start += count, count = BUY_ORDERS_NEXT_PAGE_SIZE) {
+	for (;;) {
+		const start = fetched;
 		const qp = JSON.stringify([start, count, true]);
 		const { statusCode, body } = await httpsRequest({
 			hostname: 'steamcommunity.com',
@@ -175,18 +181,37 @@ async function getMyBuyOrders() {
 		} catch {
 			throw new Error(`QueryMyBuyOrders returned a non-JSON response (HTTP ${statusCode}) — session expired or Steam changed the endpoint`);
 		}
-		if (!data || data.eResult !== 1 || !Array.isArray(data.rgBuyOrders)) {
-			throw new Error(`QueryMyBuyOrders failed (HTTP ${statusCode}, eResult ${data && data.eResult})`);
+		// Steam changed this response's shape without notice (2026-12-09): it used to be
+		// { rgBuyOrders, bMore, cTotalBuyOrders }, now { rgItems, cTotal } with no bMore.
+		// Accept both so another rename doesn't take the nightly down again.
+		if (data && data.eResult === 8 && start > 0 && count === BUY_ORDERS_PAGE_SIZE) {
+			count = BUY_ORDERS_FALLBACK_PAGE_SIZE;
+			continue;
 		}
+		const rows = data && (Array.isArray(data.rgItems) ? data.rgItems : data.rgBuyOrders);
+		if (!data || data.eResult !== 1 || !Array.isArray(rows)) {
+			throw new Error(
+				`QueryMyBuyOrders failed (HTTP ${statusCode}, eResult ${data && data.eResult}, fields: ${data ? Object.keys(data).join(',') : 'none'})`,
+			);
+		}
+		const total = data.cTotal ?? data.cTotalBuyOrders;
 
-		for (const { order } of data.rgBuyOrders) {
+		for (const { order } of rows) {
 			const id = String(order.buy_orderid);
+			fetched++;
 			if (seen.has(id) || order.wallet_currency !== INR_CURRENCY_ID) continue;
 			seen.add(id);
 			orders.push({ id, name: order.hash_name, bidPaise: order.price });
 		}
 
-		if (!data.bMore || data.rgBuyOrders.length === 0) return orders;
+		const done = rows.length === 0 || (data.bMore === undefined ? fetched >= total : !data.bMore);
+		if (done) {
+			// A truncated list would silently skip orders in the risk check / cancel-all, so fail loudly.
+			if (Number.isFinite(total) && fetched < total) {
+				throw new Error(`QueryMyBuyOrders returned ${fetched} of ${total} buy orders`);
+			}
+			return orders;
+		}
 		await new Promise((resolve) => setTimeout(resolve, 1000));
 	}
 }
