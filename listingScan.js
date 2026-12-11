@@ -17,8 +17,9 @@ const MAX_CONSECUTIVE_UNREADABLE = 3; // this many pages in a row with no prices
 const MAX_CONSECUTIVE_SERVER_ERRORS = 3; // this many skins in a row failing with HTTP 5xx means Steam is having trouble
 const VOLUME_WINDOW_S = 24 * 3600;
 const MAX_HISTORY_LAG_S = 6 * 3600;
-// Retried: connection errors and HTTP 5xx (a one-off 500 stopped a run on 2026-11-26 and the page
-// loaded fine later). Never HTTP 429 or other 4xx, where calling again could extend a ban.
+// Retried: connection errors, HTTP 5xx (a one-off 500 stopped a run on 2026-11-26 and the page
+// loaded fine later) and 200 pages with no readable prices (Steam intermittently omits the embedded
+// price data; seen 2026-12-09/10). Never HTTP 429 or other 4xx, where calling again could extend a ban.
 const TRANSIENT_NETWORK_CODES = new Set(['ECONNRESET', 'ETIMEDOUT', 'ECONNABORTED', 'EPIPE', 'EAI_AGAIN', 'ERR_STREAM_PREMATURE_CLOSE']);
 const RETRY_DELAYS_MS = [10000, 30000];
 
@@ -129,8 +130,12 @@ async function scanListings(items, cookieString, { fetchPage = fetchListingPage,
 			let problem;
 			try {
 				response = await fetchPage(cookieString, members[0].market_hash_name);
-				if (response.statusCode < 500 || delay === undefined) break;
-				problem = `HTTP ${response.statusCode}`;
+				// Steam sometimes serves a 200 page without its embedded price data (seen 2026-12-09/10:
+				// the same page parsed fine on the next fetch). Retry it like a 5xx so one bad page
+				// neither counts toward the unreadable-pages stop nor leaves the pool unpriced.
+				if (response.statusCode >= 500) problem = `HTTP ${response.statusCode}`;
+				else if (response.statusCode === 200 && parseListingPage(response.body).prices.size === 0) problem = 'page had no readable prices';
+				if (!problem || delay === undefined) break;
 			} catch (err) {
 				if (!TRANSIENT_NETWORK_CODES.has(err.code) || delay === undefined) {
 					stopped = `request failed for ${family}: ${err.code || err.message}`;
