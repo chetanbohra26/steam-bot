@@ -1,0 +1,288 @@
+// Finds skins that are not in the pool yet, using the market's own search, and shows what adding
+// them would do. DRY RUN BY DEFAULT: nothing is written unless --write is passed.
+//
+//   node discoverItems.js [--top N] [--max-new-skins N] [--write]
+//
+// Why this exists: `npm run pick-items` (the only thing that ever changed the pool's membership)
+// has been broken since 2026-11-25, when Steam retired /market/search/render. Steam's market page
+// now loads results through GET /market/actions?q=Search&qp=[params] (the `x-valve-request-type:
+// queryAction` header, same family as QueryMyBuyOrders in market.js). Verified 2026-12-14:
+//   - one row per SKIN (all wears and StatTrak™ grouped), not one per wear; `cSellOrders` is the
+//     skin's total listing count and `asset_description.market_hash_name` is one representative wear
+//   - filters: { Type: ['CSGO_Type_Rifle', ...] } (OR across values; no `730_` or `tag_` prefix)
+//   - price: { eCurrency, unMin, unMax } in paise; sort: 2 = listings, direction 0 = descending
+//   - 100 rows per page; `sort`/`direction` are top-level numbers, not an object
+// Steam has changed these endpoints without notice several times, so every response is validated
+// and the script stops with a clear reason instead of guessing.
+//
+// Flow: search the most-listed in-band weapon skins -> keep the ones whose skin is not in
+// items.json -> read each one's listing page (price and 24h volume for every wear, the same data
+// the nightly price-only scan uses, so no priceoverview calls) -> keep wears that clear the pool's
+// price band and volume floor -> report where they would rank and what they would displace.
+const fs = require('fs');
+const { login } = require('./auth');
+const { getSession, httpsRequest } = require('./market');
+const { fetchListingPage, parseListingPage, skinFamily } = require('./listingScan');
+
+const APPID = 730;
+const EXPECTED_CURRENCY = '24'; // INR, as in listingScan.js
+const INR_CURRENCY_ID = 24;
+// These mirror selectPilotItems.js (which cannot be required: it runs its main() on load). Keep in sync.
+const MIN_PRICE_PAISE = 2500;
+const MAX_PRICE_PAISE = 50000;
+const MIN_VOLUME = 5;
+const TARGET_COUNT = 1000;
+const EXCLUDED_NAME_PATTERN = /^Souvenir /;
+const WEAPON_TYPES = ['CSGO_Type_Pistol', 'CSGO_Type_SMG', 'CSGO_Type_Rifle', 'CSGO_Type_Shotgun', 'CSGO_Type_Machinegun', 'CSGO_Type_SniperRifle'];
+
+const SEARCH_PAGE_SIZE = 100; // Steam's cap per page; larger counts are silently clamped to 100
+const SEARCH_PAGE_DELAY_MS = 3000;
+const LISTING_PAGE_DELAY_MS = 8000; // same pace as listingScan.js
+const PAGE_JITTER = 0.2;
+const SORT_BY_LISTINGS = 2;
+const DIRECTION_DESCENDING = 0;
+const RETRY_DELAYS_MS = [10000, 30000];
+const TRANSIENT_NETWORK_CODES = new Set(['ECONNRESET', 'ETIMEDOUT', 'ECONNABORTED', 'EPIPE', 'EAI_AGAIN', 'ERR_STREAM_PREMATURE_CLOSE']);
+const POOL_FILE = './items.json';
+const DEFAULT_TOP = 600;
+const DEFAULT_MAX_NEW_SKINS = 25;
+const BROWSER_USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36';
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const jittered = (ms) => Math.round(ms * (1 - PAGE_JITTER + Math.random() * 2 * PAGE_JITTER));
+const rupees = (paise) => `₹${(paise / 100).toFixed(2)}`;
+
+function parseArgs(argv) {
+	const number = (flag, fallback) => {
+		const i = argv.indexOf(flag);
+		if (i < 0) return fallback;
+		const value = Number(argv[i + 1]);
+		if (!Number.isInteger(value) || value <= 0) throw new Error(`${flag} needs a positive whole number`);
+		return value;
+	};
+	return { top: number('--top', DEFAULT_TOP), maxNewSkins: number('--max-new-skins', DEFAULT_MAX_NEW_SKINS), write: argv.includes('--write') };
+}
+
+// One Search request. Returns { status, data } where data is the parsed `data` object or null.
+async function fetchSearchPage(cookieString, start) {
+	const params = {
+		appid: APPID,
+		filters: { Type: WEAPON_TYPES },
+		price: { eCurrency: INR_CURRENCY_ID, unMin: MIN_PRICE_PAISE, unMax: MAX_PRICE_PAISE },
+		accessoryFilters: {},
+		start,
+		count: SEARCH_PAGE_SIZE,
+		sort: SORT_BY_LISTINGS,
+		direction: DIRECTION_DESCENDING,
+	};
+	const { statusCode, body } = await httpsRequest({
+		hostname: 'steamcommunity.com',
+		path: `/market/actions?q=Search&qp=${encodeURIComponent(JSON.stringify([params]))}`,
+		method: 'GET',
+		headers: {
+			'User-Agent': BROWSER_USER_AGENT,
+			'Cookie': cookieString,
+			'Accept': '*/*',
+			'x-valve-request-type': 'queryAction',
+			'Referer': 'https://steamcommunity.com/market/search?appid=730',
+		},
+	});
+	let data = null;
+	try {
+		data = JSON.parse(body).data;
+	} catch {
+		// leave null: the caller reports it with the status code
+	}
+	return { status: statusCode, data };
+}
+
+// Fetches the most-listed in-band weapon skins, up to `top` rows. Returns { rows, total, stopped }.
+// A row is { family, hashName, listings }: the skin, one wear's hash name to load its page with,
+// and the skin's total listing count.
+async function searchTopSkins(cookieString, top, { fetchPage = fetchSearchPage, wait = sleep, log = console.log } = {}) {
+	const rows = [];
+	const seen = new Set();
+	let total = null;
+	for (let start = 0; rows.length < top; ) {
+		if (start > 0) await wait(jittered(SEARCH_PAGE_DELAY_MS));
+		let response;
+		for (let attempt = 0; ; attempt++) {
+			const delay = RETRY_DELAYS_MS[attempt];
+			try {
+				response = await fetchPage(cookieString, start);
+			} catch (err) {
+				if (!TRANSIENT_NETWORK_CODES.has(err.code) || delay === undefined) return { rows, total, stopped: `search request failed: ${err.code || err.message}` };
+				log(`  search page at ${start}: ${err.code}; retrying in ${delay / 1000}s...`);
+				await wait(delay);
+				continue;
+			}
+			if (response.status >= 500 && delay !== undefined) {
+				log(`  search page at ${start}: HTTP ${response.status}; retrying in ${delay / 1000}s...`);
+				await wait(delay);
+				continue;
+			}
+			break;
+		}
+		if (response.status === 429) return { rows, total, stopped: 'search rate-limited (HTTP 429) — do not retry immediately, wait hours' };
+		const { data } = response;
+		if (response.status !== 200 || !data || !Array.isArray(data.results)) {
+			return { rows, total, stopped: `Search returned an unexpected response (HTTP ${response.status}, fields: ${data ? Object.keys(data).join(',') : 'none'}) — session expired or Steam changed the endpoint` };
+		}
+		if (total === null) total = data.total_count ?? null;
+		if (data.results.length === 0) break;
+		for (const result of data.results) {
+			const desc = result.asset_description || {};
+			const hashName = desc.market_hash_name;
+			if (!hashName) continue;
+			const family = skinFamily(desc.market_bucket_group_name || hashName);
+			if (seen.has(family)) continue;
+			seen.add(family);
+			rows.push({ family, hashName, listings: result.cSellOrders });
+		}
+		start += data.results.length;
+		if (total !== null && start >= total) break;
+	}
+	return { rows: rows.slice(0, top), total, stopped: null };
+}
+
+// Skins from the search that have no item in the pool yet, in search order (most listed first).
+function selectNewSkins(rows, pool) {
+	const known = new Set(pool.map((item) => skinFamily(item.market_hash_name)));
+	return rows.filter((row) => !known.has(row.family));
+}
+
+// Every wear on a listing page that the pool would accept.
+function qualifyWears(page, family) {
+	const wears = [];
+	for (const [name, price] of page.prices) {
+		if (skinFamily(name) !== family) continue;
+		const volume = page.volumes.get(name);
+		if (EXCLUDED_NAME_PATTERN.test(name) || !(price >= MIN_PRICE_PAISE && price <= MAX_PRICE_PAISE) || !(volume >= MIN_VOLUME)) continue;
+		wears.push({ name, market_hash_name: name, appid: APPID, quantity: 1, price_paise: price, volume });
+	}
+	return wears;
+}
+
+// Reads one skin's listing page, retrying 5xx, dropped connections and pages with no readable
+// prices the same way listingScan.js does. Returns { page, stopped }.
+async function loadSkin(cookieString, row, { fetchPage = fetchListingPage, wait = sleep, log = console.log } = {}) {
+	let response;
+	for (let attempt = 0; ; attempt++) {
+		const delay = RETRY_DELAYS_MS[attempt];
+		let problem = null;
+		try {
+			response = await fetchPage(cookieString, row.hashName);
+			if (response.statusCode >= 500) problem = `HTTP ${response.statusCode}`;
+			else if (response.statusCode === 200 && parseListingPage(response.body).prices.size === 0) problem = 'no readable prices';
+		} catch (err) {
+			if (!TRANSIENT_NETWORK_CODES.has(err.code) || delay === undefined) return { page: null, stopped: `request failed for ${row.family}: ${err.code || err.message}` };
+			problem = err.code;
+		}
+		if (!problem || delay === undefined) break;
+		log(`    ${row.family}: ${problem}; retrying in ${delay / 1000}s...`);
+		await wait(delay);
+	}
+	if (response.statusCode === 429) return { page: null, stopped: 'rate-limited (HTTP 429) — do not retry immediately, wait hours' };
+	if (response.statusCode !== 200) return { page: null, stopped: `listing page returned HTTP ${response.statusCode} for ${row.family}` };
+	const page = parseListingPage(response.body);
+	if (page.prices.size > 0 && page.currencies.join() !== EXPECTED_CURRENCY) {
+		return { page: null, stopped: `listing page currency was ${page.currencies.join() || 'missing'}, expected ${EXPECTED_CURRENCY} (INR) — is the session logged in?` };
+	}
+	return { page, stopped: null };
+}
+
+// What the pool would look like with `additions` merged in and the whole thing re-ranked by
+// volume (the order pick-items used to produce). Pure: nothing is written.
+function previewPool(pool, additions) {
+	const indexed = [...pool, ...additions].map((item, order) => ({ item, order }));
+	indexed.sort((a, b) => (b.item.volume || 0) - (a.item.volume || 0) || a.order - b.order);
+	const merged = indexed.map((entry) => entry.item).filter((item) => (item.volume || 0) >= MIN_VOLUME).slice(0, TARGET_COUNT);
+	const names = new Set(merged.map((item) => item.market_hash_name));
+	const addedNames = new Set(additions.map((item) => item.market_hash_name));
+	const currentTop = new Set(pool.slice(0, 500).map((item) => item.market_hash_name));
+	const newTop = new Set(merged.slice(0, 500).map((item) => item.market_hash_name));
+	return {
+		merged,
+		added: additions.filter((item) => names.has(item.market_hash_name)).map((item) => ({ item, rank: merged.indexOf(item) + 1 })),
+		dropped: pool.filter((item) => !names.has(item.market_hash_name)),
+		top500Entering: [...newTop].filter((n) => !currentTop.has(n)).length,
+		top500Leaving: [...currentTop].filter((n) => !newTop.has(n)).length,
+		newInTop500: [...newTop].filter((n) => addedNames.has(n)).length,
+	};
+}
+
+async function discover(args, pool, cookieString, { searchPage = fetchSearchPage, fetchPage = fetchListingPage, wait = sleep, log = console.log } = {}) {
+	log(`Searching Steam's market for the top ${args.top} in-band weapon skins by listing count...`);
+	const search = await searchTopSkins(cookieString, args.top, { fetchPage: searchPage, wait, log });
+	if (search.stopped) return { stopped: search.stopped, additions: [], skinsChecked: 0, newSkins: [] };
+	const newSkins = selectNewSkins(search.rows, pool);
+	log(`  ${search.rows.length} skins returned (of ${search.total ?? '?'} matching); ${search.rows.length - newSkins.length} already in the pool, ${newSkins.length} new.`);
+
+	const toCheck = newSkins.slice(0, args.maxNewSkins);
+	if (newSkins.length > toCheck.length) log(`  Checking the ${toCheck.length} most-listed new skins (--max-new-skins ${args.maxNewSkins}); ${newSkins.length - toCheck.length} left for a later run.`);
+	const additions = [];
+	let checked = 0;
+	for (const row of toCheck) {
+		if (checked > 0) await wait(jittered(LISTING_PAGE_DELAY_MS));
+		const { page, stopped } = await loadSkin(cookieString, row, { fetchPage, wait, log });
+		if (stopped) return { stopped, additions, skinsChecked: checked, newSkins };
+		checked++;
+		const wears = qualifyWears(page, row.family);
+		additions.push(...wears);
+		const detail = wears.length
+			? ' — ' + wears.map((w) => `${w.name.replace(row.family, '').trim() || 'base'} ${rupees(w.price_paise)} vol ${w.volume}`).join(', ')
+			: page.prices.size === 0
+				? ' (page had no readable prices after retries)'
+				: '';
+		log(`  [${checked}/${toCheck.length}] ${row.family} (${row.listings} listed): ${wears.length} wear(s) qualify${detail}`);
+	}
+	return { stopped: null, additions, skinsChecked: checked, newSkins };
+}
+
+function report(pool, result, args, log = console.log) {
+	const preview = previewPool(pool, result.additions);
+	log(`\n${result.additions.length} wear(s) from ${result.skinsChecked} new skin(s) clear the price band and volume floor (${MIN_VOLUME}).`);
+	if (preview.added.length) {
+		log('Would add (rank by volume in the re-ranked pool):');
+		for (const { item, rank } of preview.added.slice(0, 30)) log(`  #${rank}  ${item.name} — ${rupees(item.price_paise)}, volume ${item.volume}`);
+		if (preview.added.length > 30) log(`  ...and ${preview.added.length - 30} more`);
+	}
+	const lowVolume = pool.filter((item) => (item.volume || 0) < MIN_VOLUME);
+	log(`\nPool today: ${pool.length} items. After merging and re-ranking by volume: ${preview.merged.length} items.`);
+	log(`  ${preview.dropped.length} current item(s) would drop out (${lowVolume.length} are below the volume floor of ${MIN_VOLUME} now).`);
+	log(`  The top 500, which is what \`up\` orders from, would change by ${preview.top500Leaving} item(s) out and ${preview.top500Entering} in (${preview.newInTop500} of them new).`);
+	log('  Note: today\'s pool order is the 2026-11-17 volume ranking; it has not been re-ranked since, so a re-rank moves items even without additions.');
+	return preview;
+}
+
+async function main() {
+	const args = parseArgs(process.argv.slice(2));
+	const pool = JSON.parse(fs.readFileSync(POOL_FILE, 'utf8'));
+	await login();
+	const { cookieString } = getSession();
+	const result = await discover(args, pool, cookieString);
+	if (result.stopped) {
+		console.error(`\nStopped early: ${result.stopped}`);
+		if (args.write) console.error('Not writing items.json from a partial run.');
+		else if (result.additions.length) report(pool, result, args);
+		process.exitCode = 1;
+		return;
+	}
+	const preview = report(pool, result, args);
+	if (!args.write) {
+		console.log('\nDry run — items.json not written. Re-run with --write to apply this.');
+		return;
+	}
+	fs.writeFileSync(POOL_FILE, JSON.stringify(preview.merged.map(({ name, market_hash_name, appid, quantity, price_paise, volume }) => ({ name, market_hash_name, appid, quantity, price_paise, volume })), null, '\t') + '\n');
+	console.log(`\nWrote ${POOL_FILE}: ${preview.merged.length} items.`);
+}
+
+if (require.main === module) {
+	// Exit non-zero on any uncaught error so n8n marks the run failed and sends the alert.
+	main().catch((err) => {
+		console.error(err);
+		process.exitCode = 1;
+	});
+}
+
+module.exports = { parseArgs, searchTopSkins, selectNewSkins, qualifyWears, loadSkin, previewPool, discover };
