@@ -3,6 +3,10 @@
 //
 //   node discoverItems.js [--top N] [--max-new-skins N] [--write]
 //
+// By default it looks at every in-band weapon skin the search returns and reads the listing page of
+// every skin that is not in the pool and was not checked in the last 30 days (discoverChecked.json),
+// most-listed first. --top and --max-new-skins only exist to shorten a run.
+//
 // Why this exists: the old `npm run pick-items` (the only thing that ever changed the pool's membership; see HISTORY.md)
 // has been broken since 2026-11-25, when Steam retired /market/search/render. Steam's market page
 // now loads results through GET /market/actions?q=Search&qp=[params] (the `x-valve-request-type:
@@ -44,8 +48,10 @@ const DIRECTION_DESCENDING = 0;
 const RETRY_DELAYS_MS = [10000, 30000];
 const TRANSIENT_NETWORK_CODES = new Set(['ECONNRESET', 'ETIMEDOUT', 'ECONNABORTED', 'EPIPE', 'EAI_AGAIN', 'ERR_STREAM_PREMATURE_CLOSE']);
 const POOL_FILE = './items.json';
-const DEFAULT_TOP = 600;
-const DEFAULT_MAX_NEW_SKINS = 25;
+// Skins whose listing page was read but did not make it into the pool are remembered here, so a weekly
+// run only fetches skins it has not seen lately. Only written together with items.json (--write).
+const CHECKED_FILE = './discoverChecked.json';
+const CHECKED_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const BROWSER_USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36';
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -60,7 +66,8 @@ function parseArgs(argv) {
 		if (!Number.isInteger(value) || value <= 0) throw new Error(`${flag} needs a positive whole number`);
 		return value;
 	};
-	return { top: number('--top', DEFAULT_TOP), maxNewSkins: number('--max-new-skins', DEFAULT_MAX_NEW_SKINS), write: argv.includes('--write') };
+	// null means no limit.
+	return { top: number('--top', null), maxNewSkins: number('--max-new-skins', null), write: argv.includes('--write') };
 }
 
 // One Search request. Returns { status, data } where data is the parsed `data` object or null.
@@ -96,10 +103,11 @@ async function fetchSearchPage(cookieString, start) {
 	return { status: statusCode, data };
 }
 
-// Fetches the most-listed in-band weapon skins, up to `top` rows. Returns { rows, total, stopped }.
+// Fetches the most-listed in-band weapon skins, up to `top` rows (null = all of them). Returns { rows, total, stopped }.
 // A row is { family, hashName, listings }: the skin, one wear's hash name to load its page with,
 // and the skin's total listing count.
 async function searchTopSkins(cookieString, top, { fetchPage = fetchSearchPage, wait = sleep, log = console.log } = {}) {
+	top = top ?? Infinity;
 	const rows = [];
 	const seen = new Set();
 	let total = null;
@@ -145,10 +153,40 @@ async function searchTopSkins(cookieString, top, { fetchPage = fetchSearchPage, 
 	return { rows: rows.slice(0, top), total, stopped: null };
 }
 
-// Skins from the search that have no item in the pool yet, in search order (most listed first).
-function selectNewSkins(rows, pool) {
+// Skins from the search that have no item in the pool yet and were not read within CHECKED_TTL_MS,
+// in search order (most listed first).
+function selectNewSkins(rows, pool, checked = {}, now = Date.now()) {
 	const known = new Set(pool.map((item) => skinFamily(item.market_hash_name)));
-	return rows.filter((row) => !known.has(row.family));
+	const recentlyChecked = (family) => now - Date.parse(checked[family]) < CHECKED_TTL_MS;
+	return rows.filter((row) => !known.has(row.family) && !recentlyChecked(row.family));
+}
+
+// The remembered skins, as { family: ISO time }. A missing or unreadable file means "nothing checked yet".
+function loadChecked(file = CHECKED_FILE, log = console.log) {
+	if (!fs.existsSync(file)) return {};
+	try {
+		const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+		if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed;
+	} catch {
+		// fall through to the warning
+	}
+	log(`  ${file} could not be read; treating every skin as unchecked.`);
+	return {};
+}
+
+// Adds `families` as checked at `now` and forgets entries older than the TTL.
+function updateChecked(checked, families, now = Date.now()) {
+	const next = {};
+	for (const [family, at] of Object.entries(checked)) if (now - Date.parse(at) < CHECKED_TTL_MS) next[family] = at;
+	for (const family of families) next[family] = new Date(now).toISOString();
+	return next;
+}
+
+// Write-then-rename, so an interrupted run can't leave a half-written file behind.
+function writeJson(file, value) {
+	const tmp = `${file}.tmp`;
+	fs.writeFileSync(tmp, JSON.stringify(value, null, '\t') + '\n');
+	fs.renameSync(tmp, file);
 }
 
 // Every wear on a listing page that the pool would accept.
@@ -211,22 +249,30 @@ function previewPool(pool, additions) {
 	};
 }
 
-async function discover(args, pool, cookieString, { searchPage = fetchSearchPage, fetchPage = fetchListingPage, wait = sleep, log = console.log } = {}) {
-	log(`Searching Steam's market for the top ${args.top} in-band weapon skins by listing count...`);
+// Returns { stopped, additions, skinsChecked, verified, newSkins }. `verified` lists the skins whose page
+// was read properly (including ones with no qualifying wear), so a run can remember them; a skin whose
+// page stayed unreadable is not in it and is tried again next time. `additions` and `verified` are
+// complete up to the point where the run stopped, if it did.
+async function discover(args, pool, cookieString, { searchPage = fetchSearchPage, fetchPage = fetchListingPage, wait = sleep, log = console.log, checked: checkedSkins = {}, now = Date.now() } = {}) {
+	log(`Searching Steam's market for the ${args.top ? `top ${args.top} ` : ''}in-band weapon skins by listing count...`);
 	const search = await searchTopSkins(cookieString, args.top, { fetchPage: searchPage, wait, log });
-	if (search.stopped) return { stopped: search.stopped, additions: [], skinsChecked: 0, newSkins: [] };
-	const newSkins = selectNewSkins(search.rows, pool);
-	log(`  ${search.rows.length} skins returned (of ${search.total ?? '?'} matching); ${search.rows.length - newSkins.length} already in the pool, ${newSkins.length} new.`);
+	if (search.stopped) return { stopped: search.stopped, additions: [], skinsChecked: 0, verified: [], newSkins: [] };
+	const notInPool = selectNewSkins(search.rows, pool, {}, now);
+	const newSkins = selectNewSkins(search.rows, pool, checkedSkins, now);
+	log(`  ${search.rows.length} skins returned (of ${search.total ?? '?'} matching); ${search.rows.length - notInPool.length} already in the pool, ${notInPool.length - newSkins.length} checked within ${CHECKED_TTL_MS / 86400000} days, ${newSkins.length} to check.`);
 
-	const toCheck = newSkins.slice(0, args.maxNewSkins);
+	const toCheck = args.maxNewSkins ? newSkins.slice(0, args.maxNewSkins) : newSkins;
 	if (newSkins.length > toCheck.length) log(`  Checking the ${toCheck.length} most-listed new skins (--max-new-skins ${args.maxNewSkins}); ${newSkins.length - toCheck.length} left for a later run.`);
+	if (toCheck.length) log(`  About ${Math.ceil((toCheck.length * (LISTING_PAGE_DELAY_MS / 1000 + 0.5)) / 60)} minute(s) at ${LISTING_PAGE_DELAY_MS / 1000}s per page.`);
 	const additions = [];
+	const verified = [];
 	let checked = 0;
 	for (const row of toCheck) {
 		if (checked > 0) await wait(jittered(LISTING_PAGE_DELAY_MS));
 		const { page, stopped } = await loadSkin(cookieString, row, { fetchPage, wait, log });
-		if (stopped) return { stopped, additions, skinsChecked: checked, newSkins };
+		if (stopped) return { stopped, additions, skinsChecked: checked, verified, newSkins };
 		checked++;
+		if (page.prices.size > 0) verified.push(row.family);
 		const wears = qualifyWears(page, row.family);
 		additions.push(...wears);
 		const detail = wears.length
@@ -236,7 +282,7 @@ async function discover(args, pool, cookieString, { searchPage = fetchSearchPage
 				: '';
 		log(`  [${checked}/${toCheck.length}] ${row.family} (${row.listings} listed): ${wears.length} wear(s) qualify${detail}`);
 	}
-	return { stopped: null, additions, skinsChecked: checked, newSkins };
+	return { stopped: null, additions, skinsChecked: checked, verified, newSkins };
 }
 
 function report(pool, result, args, log = console.log) {
@@ -260,21 +306,26 @@ async function main() {
 	const pool = JSON.parse(fs.readFileSync(POOL_FILE, 'utf8'));
 	await login();
 	const { cookieString } = getSession();
-	const result = await discover(args, pool, cookieString);
-	if (result.stopped) {
-		console.error(`\nStopped early: ${result.stopped}`);
-		if (args.write) console.error('Not writing items.json from a partial run.');
-		else if (result.additions.length) report(pool, result, args);
-		process.exitCode = 1;
-		return;
+	const checked = loadChecked();
+	const result = await discover(args, pool, cookieString, { checked });
+	// What a stopped run found is still valid (each skin is read independently), so with --write it is
+	// kept and the rest is picked up next time. A stopped run still exits 1 so the failure alert fires.
+	if (result.stopped) console.error(`\nStopped early: ${result.stopped}`);
+	const keepPartial = result.stopped && args.write;
+	if (!result.stopped || result.additions.length) {
+		const preview = report(pool, result, args);
+		if (args.write) {
+			writeJson(POOL_FILE, preview.merged.map(({ name, market_hash_name, appid, quantity, price_paise, volume }) => ({ name, market_hash_name, appid, quantity, price_paise, volume })));
+			console.log(`\nWrote ${POOL_FILE}: ${preview.merged.length} items.`);
+		}
 	}
-	const preview = report(pool, result, args);
-	if (!args.write) {
-		console.log('\nDry run — items.json not written. Re-run with --write to apply this.');
-		return;
+	if (args.write) {
+		writeJson(CHECKED_FILE, updateChecked(checked, result.verified));
+		console.log(`Remembered ${result.verified.length} checked skin(s) in ${CHECKED_FILE}${keepPartial ? ' (partial run; the rest will be read next time)' : ''}.`);
+	} else if (!result.stopped) {
+		console.log('\nDry run — items.json and ' + CHECKED_FILE + ' not written. Re-run with --write to apply this.');
 	}
-	fs.writeFileSync(POOL_FILE, JSON.stringify(preview.merged.map(({ name, market_hash_name, appid, quantity, price_paise, volume }) => ({ name, market_hash_name, appid, quantity, price_paise, volume })), null, '\t') + '\n');
-	console.log(`\nWrote ${POOL_FILE}: ${preview.merged.length} items.`);
+	if (result.stopped) process.exitCode = 1;
 }
 
 if (require.main === module) {
@@ -285,4 +336,4 @@ if (require.main === module) {
 	});
 }
 
-module.exports = { parseArgs, searchTopSkins, selectNewSkins, qualifyWears, loadSkin, previewPool, discover };
+module.exports = { parseArgs, searchTopSkins, selectNewSkins, loadChecked, updateChecked, qualifyWears, loadSkin, previewPool, discover };
