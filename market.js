@@ -220,30 +220,50 @@ async function getMyBuyOrderIds() {
 	return (await getMyBuyOrders()).map((o) => o.id);
 }
 
+// Cancelling is idempotent, so a transient failure (an Akamai edge HTTP 5xx like the 504s that
+// failed two cancels and blocked the whole 2026-12-13 weekly down -> up-noprice run, or a dropped
+// connection) is retried after these delays. Other non-200 responses still fail immediately.
+const CANCEL_RETRY_DELAYS_MS = [5000, 15000];
+
 async function cancelBuyOrder(buy_orderid) {
 	const { cookieString, sessionid } = getSession();
 	const body = new URLSearchParams({ sessionid, buy_orderid: buy_orderid.toString() }).toString();
 
-	const { statusCode, body: responseBody } = await httpsRequest(
-		{
-			hostname: 'steamcommunity.com',
-			path: '/market/cancelbuyorder/',
-			method: 'POST',
-			headers: {
-				...BROWSER_HEADERS,
-				'Content-Type': 'application/x-www-form-urlencoded',
-				'Cookie': cookieString,
-				'Referer': 'https://steamcommunity.com/market/',
-				'Origin': 'https://steamcommunity.com',
-				'X-Requested-With': 'XMLHttpRequest',
-				'Content-Length': Buffer.byteLength(body),
-			},
-		},
-		body,
-	);
+	for (let attempt = 0; ; attempt++) {
+		const delay = CANCEL_RETRY_DELAYS_MS[attempt];
+		let response;
+		try {
+			response = await httpsRequest(
+				{
+					hostname: 'steamcommunity.com',
+					path: '/market/cancelbuyorder/',
+					method: 'POST',
+					headers: {
+						...BROWSER_HEADERS,
+						'Content-Type': 'application/x-www-form-urlencoded',
+						'Cookie': cookieString,
+						'Referer': 'https://steamcommunity.com/market/',
+						'Origin': 'https://steamcommunity.com',
+						'X-Requested-With': 'XMLHttpRequest',
+						'Content-Length': Buffer.byteLength(body),
+					},
+				},
+				body,
+			);
+		} catch (err) {
+			if (delay === undefined) throw err;
+			await new Promise((resolve) => setTimeout(resolve, delay));
+			continue;
+		}
 
-	if (statusCode !== 200) {
-		throw new Error(`Failed to cancel buy order ${buy_orderid} (HTTP ${statusCode}): ${responseBody}`);
+		if (response.statusCode >= 500 && delay !== undefined) {
+			await new Promise((resolve) => setTimeout(resolve, delay));
+			continue;
+		}
+		if (response.statusCode !== 200) {
+			throw new Error(`Failed to cancel buy order ${buy_orderid} (HTTP ${response.statusCode}): ${response.body}`);
+		}
+		return;
 	}
 }
 
