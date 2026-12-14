@@ -287,14 +287,17 @@ async function discover(args, pool, cookieString, { searchPage = fetchSearchPage
 		const readable = page.prices.size > 0;
 		const volumeMissing = readable && hasUnreadableVolume(page, row.family);
 		if (readable && !volumeMissing) verified.push(row.family);
-		const wears = qualifyWears(page, row.family);
+		// A skin with an in-band wear whose sales history can't be read is left out entirely (not half
+		// added): once any wear of a skin is in the pool the whole skin counts as known and would never be
+		// read again, so the unreadable wear would never be retried. Left out, it is read again next run.
+		const wears = volumeMissing ? [] : qualifyWears(page, row.family);
 		additions.push(...wears);
 		const detail = wears.length
 			? ' — ' + wears.map((w) => `${w.name.replace(row.family, '').trim() || 'base'} ${rupees(w.price_paise)} vol ${w.volume}`).join(', ')
 			: !readable
 				? ' (page had no readable prices after retries)'
 				: volumeMissing
-					? ' (sales history unreadable for an in-band wear; will be retried)'
+					? ` (sales history unreadable for an in-band wear; skipping the whole skin until it can be read, ${qualifyWears(page, row.family).length} wear(s) would otherwise qualify)`
 					: '';
 		log(`  [${checked}/${toCheck.length}] ${row.family} (${row.listings} listed): ${wears.length} wear(s) qualify${detail}`);
 		// Same rule as the nightly scan: pages that keep coming back empty mean Steam's page format changed,
