@@ -9,6 +9,7 @@
 		"down": "node cancelAllBuyOrders.js",
 		"pick-items": "node selectPilotItems.js",
 		"up-noprice": "node index.js --cached",
+		"refresh-item-prices": "node selectPilotItems.js --price-only",
 		"pick-items-priceonly": "node selectPilotItems.js --price-only",
 		"discover": "node discoverItems.js",
 		"dry-run": "node dryRunUp.js"

@@ -12,7 +12,7 @@ const LIMIT = 500; // pool currently has 365 qualified items (below this), so th
 const DISCOUNT_FACTOR = 0.60;
 const PLACED_ORDERS_FILE = './placedOrders.json';
 // What each active order was actually based on: { market_hash_name: { ref_price_paise, bid_paise, placedAt } }.
-// pick-items-priceonly compares fresh prices against ref_price_paise, since items.json's own price gets
+// refresh-item-prices compares fresh prices against ref_price_paise, since items.json's own price gets
 // overwritten by every refresh and so can't serve as the baseline. cancelAllBuyOrders.js clears it with placedOrders.json.
 const ORDER_BIDS_FILE = './orderBids.json';
 const PRICE_HISTORY_FILE = './priceHistory.jsonl';

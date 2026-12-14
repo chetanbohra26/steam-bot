@@ -90,7 +90,7 @@ const CACHE_FILE = './pickItemsCache.json';
 // Cached stage-1 candidates are reused only for this long — long enough that a weekly refresh
 // spread over several runs (a cap or rate-limit stop, then a follow-up over the weekend) keeps
 // one candidate list; after that a run rescans stage 1 so new releases and moved prices show up.
-// The tradeoff: a reused list's stage-1 prices are as old as the list (run pick-items-priceonly
+// The tradeoff: a reused list's stage-1 prices are as old as the list (run refresh-item-prices
 // before placing orders if that matters).
 const CANDIDATES_TTL_MS = 4 * 24 * 60 * 60 * 1000;
 // A resolved volume older than this is re-fetched (oldest first, new candidates before stale ones).
