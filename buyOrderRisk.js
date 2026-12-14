@@ -7,7 +7,7 @@ const DELAY_BETWEEN_BATCHES_MS = 3000; // matches cancelAllBuyOrders.js's shared
 const PLACED_ORDERS_FILE = './placedOrders.json';
 const ORDER_BIDS_FILE = './orderBids.json';
 const DISCOUNT_FACTOR = 0.60; // matches index.js
-const NOTABLE_PCT_CHANGE = 20; // matches selectPilotItems.js's buyOrderAdjustments.json threshold
+const NOTABLE_PCT_CHANGE = 20; // matches refreshItemPrices.js's buyOrderAdjustments.json threshold
 
 function loadOrderBids() {
 	if (!fs.existsSync(ORDER_BIDS_FILE)) return {};

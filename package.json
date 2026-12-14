@@ -7,9 +7,9 @@
 		"login": "node login.js",
 		"up": "node index.js",
 		"down": "node cancelAllBuyOrders.js",
-		"pick-items": "node selectPilotItems.js",
 		"up-noprice": "node index.js --cached",
-		"pick-items-priceonly": "node selectPilotItems.js --price-only",
+		"refresh-item-prices": "node refreshItemPrices.js",
+		"pick-items-priceonly": "node refreshItemPrices.js",
 		"discover": "node discoverItems.js",
 		"dry-run": "node dryRunUp.js"
 	},

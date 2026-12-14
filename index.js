@@ -12,14 +12,14 @@ const LIMIT = 500; // pool currently has 365 qualified items (below this), so th
 const DISCOUNT_FACTOR = 0.60;
 const PLACED_ORDERS_FILE = './placedOrders.json';
 // What each active order was actually based on: { market_hash_name: { ref_price_paise, bid_paise, placedAt } }.
-// pick-items-priceonly compares fresh prices against ref_price_paise, since items.json's own price gets
+// refresh-item-prices compares fresh prices against ref_price_paise, since items.json's own price gets
 // overwritten by every refresh and so can't serve as the baseline. cancelAllBuyOrders.js clears it with placedOrders.json.
 const ORDER_BIDS_FILE = './orderBids.json';
 const PRICE_HISTORY_FILE = './priceHistory.jsonl';
 // --cached: skip the live priceoverview fetch per item and buy off items.json's cached
-// price/volume instead. Useful right after a pick-items run, whose data is already
+// price/volume instead. Useful right after a refresh-item-prices run, whose data is already
 // fresh — avoids stacking hundreds more priceoverview calls on the same IP the same day
-// on top of what pick-items just made. createBuyOrder itself still hits the API per
+// on top of what refresh-item-prices just made. createBuyOrder itself still hits the API per
 // item, so pacing between items is unchanged either way.
 const USE_CACHED_PRICES = process.argv.includes('--cached');
 
@@ -75,7 +75,7 @@ function appendPriceHistory(item, pricePaise, volume) {
 }
 
 // items.json is a broader pool (currently up to 1000), already ranked by real trade
-// volume (highest first) by selectPilotItems.js — the "better horses to bet on"
+// volume (highest first) by discoverItems.js — the "better horses to bet on"
 // ranking. Each run places orders for the LIMIT highest-ranked ones NOT already placed
 // by a previous run, preserving that rank order, rather than re-sorting by price:
 // fill-probability is the priority here, not affordability.
@@ -114,7 +114,7 @@ async function processItem(item) {
 
 		// Log this fetch to history (every time, not just on change, so the series reflects
 		// actual sampling points), and refresh the pool's cached price/volume so items.json
-		// stays current from real usage instead of only from whenever pick-items last ran.
+		// stays current from real usage instead of only from whenever refresh-item-prices last ran.
 		appendPriceHistory(item, lowestPriceInSmallestUnit, volume);
 		if (item.price_paise !== lowestPriceInSmallestUnit || item.volume !== volume) {
 			item.price_paise = lowestPriceInSmallestUnit;
@@ -189,7 +189,7 @@ async function startBot() {
 				console.log(`  Active-orders ceiling hit: ₹${(ceilingInfo.currentPaise / 100).toFixed(2)} / ₹${(ceilingInfo.ceilingPaise / 100).toFixed(2)} committed, ₹${(knownHeadroomPaise / 100).toFixed(2)} headroom remaining.`);
 			}
 		}
-		await new Promise((resolve) => setTimeout(resolve, 6000)); // pace requests between items — see selectPilotItems.js's PRICEOVERVIEW_DELAY_MS comment: the real limit looks like a per-hour call count (~535-585 priceoverview calls), not a per-minute rate. 6s + createBuyOrder time per item keeps live up below that, but revisit if it ever hits a limit
+		await new Promise((resolve) => setTimeout(resolve, 6000)); // pace requests between items — see the old pick-items's PRICEOVERVIEW_DELAY_MS comment (HISTORY.md): the real limit looks like a per-hour call count (~535-585 priceoverview calls), not a per-minute rate. 6s + createBuyOrder time per item keeps live up below that, but revisit if it ever hits a limit
 	}
 	if (stoppedForRateLimit) {
 		console.error(`\nRate-limited — stopped early to avoid extending the ban. ${placedOrders.size} order(s) tracked as placed; re-run after the ban clears (hours) and already-placed items will be skipped.`);
