@@ -3,7 +3,7 @@
 //
 //   node discoverItems.js [--top N] [--max-new-skins N] [--write]
 //
-// Why this exists: `npm run pick-items` (the only thing that ever changed the pool's membership)
+// Why this exists: the old `npm run pick-items` (the only thing that ever changed the pool's membership; see HISTORY.md)
 // has been broken since 2026-11-25, when Steam retired /market/search/render. Steam's market page
 // now loads results through GET /market/actions?q=Search&qp=[params] (the `x-valve-request-type:
 // queryAction` header, same family as QueryMyBuyOrders in market.js). Verified 2026-12-14:
@@ -17,7 +17,7 @@
 //
 // Flow: search the most-listed in-band weapon skins -> keep the ones whose skin is not in
 // items.json -> read each one's listing page (price and 24h volume for every wear, the same data
-// the nightly price-only scan uses, so no priceoverview calls) -> keep wears that clear the pool's
+// the nightly price refresh uses, so no priceoverview calls) -> keep wears that clear the pool's
 // price band and volume floor -> report where they would rank and what they would displace.
 const fs = require('fs');
 const { login } = require('./auth');
@@ -27,7 +27,7 @@ const { fetchListingPage, parseListingPage, skinFamily } = require('./listingSca
 const APPID = 730;
 const EXPECTED_CURRENCY = '24'; // INR, as in listingScan.js
 const INR_CURRENCY_ID = 24;
-// These mirror selectPilotItems.js (which cannot be required: it runs its main() on load). Keep in sync.
+// These match the rules the old pick-items used (see HISTORY.md) and refreshItemPrices.js assumes. Keep in sync.
 const MIN_PRICE_PAISE = 2500;
 const MAX_PRICE_PAISE = 50000;
 const MIN_VOLUME = 5;
@@ -192,7 +192,7 @@ async function loadSkin(cookieString, row, { fetchPage = fetchListingPage, wait 
 }
 
 // What the pool would look like with `additions` merged in and the whole thing re-ranked by
-// volume (the order pick-items used to produce). Pure: nothing is written.
+// volume (the order the old pick-items produced). Pure: nothing is written.
 function previewPool(pool, additions) {
 	const indexed = [...pool, ...additions].map((item, order) => ({ item, order }));
 	indexed.sort((a, b) => (b.item.volume || 0) - (a.item.volume || 0) || a.order - b.order);
