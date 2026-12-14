@@ -26,7 +26,7 @@
 const fs = require('fs');
 const { login } = require('./auth');
 const { getSession, httpsRequest } = require('./market');
-const { fetchListingPage, parseListingPage, skinFamily } = require('./listingScan');
+const { fetchListingPage, parseListingPage, skinFamily, MAX_CONSECUTIVE_UNREADABLE } = require('./listingScan');
 
 const APPID = 730;
 const EXPECTED_CURRENCY = '24'; // INR, as in listingScan.js
@@ -201,6 +201,17 @@ function qualifyWears(page, family) {
 	return wears;
 }
 
+// True when a wear of this skin has an in-band price but no readable sales history. qualifyWears has to
+// reject such a wear (its volume is unknown, not zero), so the skin must stay retryable instead of being
+// remembered as checked.
+function hasUnreadableVolume(page, family) {
+	for (const [name, price] of page.prices) {
+		if (skinFamily(name) !== family || EXCLUDED_NAME_PATTERN.test(name)) continue;
+		if (price >= MIN_PRICE_PAISE && price <= MAX_PRICE_PAISE && page.volumes.get(name) === undefined) return true;
+	}
+	return false;
+}
+
 // Reads one skin's listing page, retrying 5xx, dropped connections and pages with no readable
 // prices the same way listingScan.js does. Returns { page, stopped }.
 async function loadSkin(cookieString, row, { fetchPage = fetchListingPage, wait = sleep, log = console.log } = {}) {
@@ -267,20 +278,31 @@ async function discover(args, pool, cookieString, { searchPage = fetchSearchPage
 	const additions = [];
 	const verified = [];
 	let checked = 0;
+	let unreadableInARow = 0;
 	for (const row of toCheck) {
 		if (checked > 0) await wait(jittered(LISTING_PAGE_DELAY_MS));
 		const { page, stopped } = await loadSkin(cookieString, row, { fetchPage, wait, log });
 		if (stopped) return { stopped, additions, skinsChecked: checked, verified, newSkins };
 		checked++;
-		if (page.prices.size > 0) verified.push(row.family);
+		const readable = page.prices.size > 0;
+		const volumeMissing = readable && hasUnreadableVolume(page, row.family);
+		if (readable && !volumeMissing) verified.push(row.family);
 		const wears = qualifyWears(page, row.family);
 		additions.push(...wears);
 		const detail = wears.length
 			? ' — ' + wears.map((w) => `${w.name.replace(row.family, '').trim() || 'base'} ${rupees(w.price_paise)} vol ${w.volume}`).join(', ')
-			: page.prices.size === 0
+			: !readable
 				? ' (page had no readable prices after retries)'
-				: '';
+				: volumeMissing
+					? ' (sales history unreadable for an in-band wear; will be retried)'
+					: '';
 		log(`  [${checked}/${toCheck.length}] ${row.family} (${row.listings} listed): ${wears.length} wear(s) qualify${detail}`);
+		// Same rule as the nightly scan: pages that keep coming back empty mean Steam's page format changed,
+		// and the rest of a long run would only burn retries. What was found so far is kept.
+		unreadableInARow = readable ? 0 : unreadableInARow + 1;
+		if (unreadableInARow >= MAX_CONSECUTIVE_UNREADABLE) {
+			return { stopped: `${unreadableInARow} listing pages in a row had no readable prices — Steam's page format has probably changed`, additions, skinsChecked: checked, verified, newSkins };
+		}
 	}
 	return { stopped: null, additions, skinsChecked: checked, verified, newSkins };
 }
@@ -336,4 +358,4 @@ if (require.main === module) {
 	});
 }
 
-module.exports = { parseArgs, searchTopSkins, selectNewSkins, loadChecked, updateChecked, qualifyWears, loadSkin, previewPool, discover };
+module.exports = { parseArgs, searchTopSkins, selectNewSkins, loadChecked, updateChecked, qualifyWears, hasUnreadableVolume, loadSkin, previewPool, discover };
