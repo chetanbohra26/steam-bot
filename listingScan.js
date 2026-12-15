@@ -13,7 +13,15 @@ const PAGE_DELAY_MS = 8000; // pace verified over 50 pages on 2026-11-25; the re
 const PAGE_JITTER = 0.2;
 const REQUEST_TIMEOUT_MS = 30000;
 const MAX_REDIRECTS = 3;
-const MAX_CONSECUTIVE_UNREADABLE = 3; // this many pages in a row with no prices means the page format changed
+const MAX_CONSECUTIVE_UNREADABLE = 3; // this many pages in a row with no prices triggers a cool-down (see below)
+// Steam serves price-less pages in bursts (2026-12-15: three pages in a row, each still bad after its
+// own retries, while the same pages read fine a few minutes later). A burst is not a format change, so
+// hitting MAX_CONSECUTIVE_UNREADABLE pauses the scan with no requests for UNREADABLE_COOLDOWN_MS and then
+// carries on; the pages that failed are left unpriced until the next scan. Only if this many cool-downs in
+// a row each see another run of unreadable pages, with no readable page in between, does the scan stop
+// and report that the page format has probably changed.
+const UNREADABLE_COOLDOWN_MS = 5 * 60 * 1000;
+const MAX_UNREADABLE_COOLDOWNS = 3;
 const MAX_CONSECUTIVE_SERVER_ERRORS = 3; // this many skins in a row failing with HTTP 5xx means Steam is having trouble
 const VOLUME_WINDOW_S = 24 * 3600;
 const MAX_HISTORY_LAG_S = 6 * 3600;
@@ -115,6 +123,7 @@ async function scanListings(items, cookieString, { fetchPage = fetchListingPage,
 	const unpriced = [];
 	let stopped = null;
 	let unreadableInARow = 0;
+	let cooldownsInARow = 0;
 	let serverErrorsInARow = 0;
 	let index = 0;
 	const startedAt = Date.now();
@@ -179,6 +188,7 @@ async function scanListings(items, cookieString, { fetchPage = fetchListingPage,
 			break;
 		} else {
 			unreadableInARow = 0;
+			cooldownsInARow = 0; // a readable page means the burst is over
 			for (const { market_hash_name: name } of members) {
 				const price = page.prices.get(name);
 				if (price > 0) {
@@ -192,8 +202,14 @@ async function scanListings(items, cookieString, { fetchPage = fetchListingPage,
 		index++;
 		log(`${prefix} | ${priced}/${members.length} priced | ${progressSuffix(startedAt, index, families.size)}`);
 		if (unreadableInARow >= MAX_CONSECUTIVE_UNREADABLE) {
-			stopped = `${unreadableInARow} listing pages in a row had no readable prices — Steam's page format has probably changed`;
-			break;
+			if (cooldownsInARow >= MAX_UNREADABLE_COOLDOWNS) {
+				stopped = `listing pages kept coming back with no readable prices through ${MAX_UNREADABLE_COOLDOWNS} cool-downs of ${UNREADABLE_COOLDOWN_MS / 60000} min — Steam's page format has probably changed`;
+				break;
+			}
+			cooldownsInARow++;
+			log(`  ${unreadableInARow} pages in a row had no readable prices; pausing ${UNREADABLE_COOLDOWN_MS / 60000} min with no requests (cool-down ${cooldownsInARow}/${MAX_UNREADABLE_COOLDOWNS}). Those pages stay unpriced until the next scan.`);
+			await wait(UNREADABLE_COOLDOWN_MS);
+			unreadableInARow = 0;
 		}
 	}
 
