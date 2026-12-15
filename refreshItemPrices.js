@@ -151,7 +151,11 @@ async function main() {
 	// whose price has since dropped too far below their reference (see
 	// buyOrderRisk.js) and cancel them outright — unlike buyOrderAdjustments.json
 	// above, which only reports every 20%+ move (up or down) for manual review.
-	const { risky, totalOrders } = await findRiskyOrders(allItems);
+	// Only items priced in this scan are checked: a skin whose page was unreadable or skipped keeps its
+	// old cached price, and cancelling an order over a drop that may since have reversed would act on stale
+	// data. Orders for the other items are simply not checked tonight.
+	const refreshed = allItems.filter((item) => updates.has(item.market_hash_name));
+	const { risky, totalOrders } = await findRiskyOrders(refreshed);
 	console.log(`\n${totalOrders} active buy order(s) checked for risk.`);
 	if (risky.length) {
 		console.log(`${risky.length} order(s) dropped 20%+ below their reference price — cancelling:`);
