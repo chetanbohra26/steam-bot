@@ -216,4 +216,4 @@ async function scanListings(items, cookieString, { fetchPage = fetchListingPage,
 	return { updates, unpriced, stopped };
 }
 
-module.exports = { scanListings, parseListingPage, fetchListingPage, skinFamily };
+module.exports = { scanListings, parseListingPage, fetchListingPage, skinFamily, MAX_CONSECUTIVE_UNREADABLE };

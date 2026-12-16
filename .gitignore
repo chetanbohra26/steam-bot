@@ -6,3 +6,4 @@ priceHistory.jsonl
 buyOrderAdjustments.json
 orderBids.json
 refreshToken.json
+discoverChecked.json
