@@ -39,6 +39,28 @@ function saveRefreshToken(refreshToken) {
 	fs.writeFileSync(REFRESH_TOKEN_FILE, JSON.stringify({ refreshToken, savedAt: new Date().toISOString() }));
 }
 
+// Steam's web cookie (steamLoginSecure) is a JWT that lives exactly 24 hours. A saved session that is
+// still "logged in" with seconds left would be resumed and then die minutes into a 70-120 minute run
+// (2026-12-18: issued 22:00:01, expired 22:00:14, the nightly started at 22:00:00 and its order query
+// came back HTTP 401 / eResult 21 at the risk check). So a session with less than MIN_SESSION_LIFE_MS
+// left is renewed from the refresh token up front instead of resumed.
+const MIN_SESSION_LIFE_MS = 3 * 60 * 60 * 1000;
+
+// Milliseconds until the saved web cookie expires, or null when it can't be read (then it is resumed
+// as before, since nothing is known against it).
+function sessionMsLeft(cookies, now = Date.now()) {
+	try {
+		const entries = Array.isArray(cookies) ? cookies : Object.entries(cookies || {}).map(([name, value]) => `${name}=${value}`);
+		const raw = entries.map(String).find((entry) => entry.startsWith('steamLoginSecure='));
+		if (!raw) return null;
+		const value = decodeURIComponent(raw.slice('steamLoginSecure='.length).split(';')[0]);
+		const payload = JSON.parse(Buffer.from(value.split('||')[1].split('.')[1], 'base64url').toString());
+		return Number.isFinite(payload.exp) ? payload.exp * 1000 - now : null;
+	} catch {
+		return null;
+	}
+}
+
 function isLoggedIn() {
 	return new Promise((resolve) => {
 		community.loggedIn((err, loggedIn) => resolve(!err && loggedIn));
@@ -80,14 +102,20 @@ async function cookiesFromQrLogin() {
 async function login() {
 	const cookies = loadSession();
 
+	let resumable = false; // saved cookies Steam still accepts, even if they are about to expire
 	if (cookies) {
 		community.setCookies(cookies);
 		if (await isLoggedIn()) {
-			console.log('Resumed existing session');
-			return community;
+			const msLeft = sessionMsLeft(cookies);
+			if (msLeft === null || msLeft >= MIN_SESSION_LIFE_MS) {
+				console.log('Resumed existing session');
+				return community;
+			}
+			resumable = true;
+			console.log(`Session is valid but has only ${Math.max(0, Math.round(msLeft / 60000))} min left; renewing it before a long run...`);
+		} else {
+			console.log('Session expired, logging in again...');
 		}
-
-		console.log('Session expired, logging in again...');
 	}
 
 	// Cheapest renewal first: a saved refresh token from an earlier QR login.
@@ -105,6 +133,13 @@ async function login() {
 		} catch (err) {
 			console.log(`The saved refresh token no longer works (${err.message}); falling back to a fresh login.`);
 		}
+	}
+
+	// A short-lived session beats starting an interactive login in an unattended run.
+	if (resumable) {
+		community.setCookies(cookies);
+		console.log('Could not renew the session; continuing with the existing one until it expires.');
+		return community;
 	}
 
 	// Default: log in by QR code. This never reads STEAM_USERNAME / STEAM_PASSWORD from .env, so those can
@@ -156,4 +191,4 @@ function getCookies() {
 	return loadSession() || [];
 }
 
-module.exports = { login, community, getCookies };
+module.exports = { login, community, getCookies, sessionMsLeft, MIN_SESSION_LIFE_MS };
