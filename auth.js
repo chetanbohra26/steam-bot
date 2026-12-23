@@ -6,12 +6,18 @@ require('dotenv').config();
 const community = new SteamCommunity();
 const SESSION_FILE = './session.json';
 
-// Write-then-rename: market.js reads the session back from this file, so an interrupted or failed write
-// must never leave it truncated.
+// For files holding credentials. Write-then-rename, so an interrupted or failed write never leaves the
+// file truncated. Owner-only mode: anyone who can read these can act as the Steam account. A leftover
+// temp file is removed first, because `mode` applies only when a file is created.
+function writePrivateFile(file, contents) {
+	const tmp = `${file}.tmp`;
+	fs.rmSync(tmp, { force: true });
+	fs.writeFileSync(tmp, contents, { mode: 0o600 });
+	fs.renameSync(tmp, file);
+}
+
 function saveSession(cookies) {
-	const tmp = `${SESSION_FILE}.tmp`;
-	fs.writeFileSync(tmp, JSON.stringify(cookies));
-	fs.renameSync(tmp, SESSION_FILE);
+	writePrivateFile(SESSION_FILE, JSON.stringify(cookies));
 }
 
 function loadSession() {
@@ -40,7 +46,7 @@ function loadRefreshToken() {
 }
 
 function saveRefreshToken(refreshToken) {
-	fs.writeFileSync(REFRESH_TOKEN_FILE, JSON.stringify({ refreshToken, savedAt: new Date().toISOString() }));
+	writePrivateFile(REFRESH_TOKEN_FILE, JSON.stringify({ refreshToken, savedAt: new Date().toISOString() }));
 }
 
 // Steam's web cookie (steamLoginSecure) is a JWT that lives exactly 24 hours. A saved session that is
@@ -68,6 +74,13 @@ function sessionMsLeft(cookies, now = Date.now()) {
 function isLoggedIn() {
 	return new Promise((resolve) => {
 		community.loggedIn((err, loggedIn) => resolve(!err && loggedIn));
+	});
+}
+
+// True only when Steam answered and said "not logged in". A failed request says nothing either way.
+function isDefinitelyLoggedOut() {
+	return new Promise((resolve) => {
+		community.loggedIn((err, loggedIn) => resolve(!err && !loggedIn));
 	});
 }
 
@@ -150,7 +163,7 @@ async function login() {
 	if (resumable) {
 		community.setCookies(cookies);
 		// The renewal attempt can take a while, so check again that Steam still accepts the old cookies.
-		if (await isLoggedIn()) {
+		if (!(await isDefinitelyLoggedOut())) {
 			console.log('Could not renew the session; continuing with the existing one until it expires.');
 			return community;
 		}

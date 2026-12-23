@@ -1,9 +1,11 @@
 node_modules/
 .env
 session.json
+session.json.tmp
 placedOrders.json
 priceHistory.jsonl
 buyOrderAdjustments.json
 orderBids.json
 refreshToken.json
+refreshToken.json.tmp
 discoverChecked.json
