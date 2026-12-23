@@ -6,8 +6,18 @@ require('dotenv').config();
 const community = new SteamCommunity();
 const SESSION_FILE = './session.json';
 
+// For files holding credentials. Write-then-rename, so an interrupted or failed write never leaves the
+// file truncated. Owner-only mode: anyone who can read these can act as the Steam account. A leftover
+// temp file is removed first, because `mode` applies only when a file is created.
+function writePrivateFile(file, contents) {
+	const tmp = `${file}.tmp`;
+	fs.rmSync(tmp, { force: true });
+	fs.writeFileSync(tmp, contents, { mode: 0o600 });
+	fs.renameSync(tmp, file);
+}
+
 function saveSession(cookies) {
-	fs.writeFileSync(SESSION_FILE, JSON.stringify(cookies));
+	writePrivateFile(SESSION_FILE, JSON.stringify(cookies));
 }
 
 function loadSession() {
@@ -36,7 +46,7 @@ function loadRefreshToken() {
 }
 
 function saveRefreshToken(refreshToken) {
-	fs.writeFileSync(REFRESH_TOKEN_FILE, JSON.stringify({ refreshToken, savedAt: new Date().toISOString() }));
+	writePrivateFile(REFRESH_TOKEN_FILE, JSON.stringify({ refreshToken, savedAt: new Date().toISOString() }));
 }
 
 // Steam's web cookie (steamLoginSecure) is a JWT that lives exactly 24 hours. A saved session that is
@@ -64,6 +74,13 @@ function sessionMsLeft(cookies, now = Date.now()) {
 function isLoggedIn() {
 	return new Promise((resolve) => {
 		community.loggedIn((err, loggedIn) => resolve(!err && loggedIn));
+	});
+}
+
+// True only when Steam answered and said "not logged in". A failed request says nothing either way.
+function isDefinitelyLoggedOut() {
+	return new Promise((resolve) => {
+		community.loggedIn((err, loggedIn) => resolve(!err && !loggedIn));
 	});
 }
 
@@ -121,25 +138,36 @@ async function login() {
 	// Cheapest renewal first: a saved refresh token from an earlier QR login.
 	const refreshToken = loadRefreshToken();
 	if (refreshToken) {
+		let renewed = null;
 		try {
-			const renewed = await cookiesFromRefreshToken(refreshToken);
+			renewed = await cookiesFromRefreshToken(refreshToken);
 			community.setCookies(renewed);
-			if (await isLoggedIn()) {
-				saveSession(renewed);
-				console.log('Session renewed from the saved refresh token (no code needed)');
-				return community;
+			if (!(await isLoggedIn())) {
+				renewed = null;
+				console.log('The saved refresh token produced cookies Steam rejected; falling back to a fresh login.');
 			}
-			console.log('The saved refresh token produced cookies Steam rejected; falling back to a fresh login.');
 		} catch (err) {
+			renewed = null;
 			console.log(`The saved refresh token no longer works (${err.message}); falling back to a fresh login.`);
+		}
+		if (renewed) {
+			// Outside the try above on purpose: a failure to write the file is a disk problem, not a bad
+			// refresh token, and it must fail the run loudly because later requests read the cookies from it.
+			saveSession(renewed);
+			console.log('Session renewed from the saved refresh token (no code needed)');
+			return community;
 		}
 	}
 
 	// A short-lived session beats starting an interactive login in an unattended run.
 	if (resumable) {
 		community.setCookies(cookies);
-		console.log('Could not renew the session; continuing with the existing one until it expires.');
-		return community;
+		// The renewal attempt can take a while, so check again that Steam still accepts the old cookies.
+		if (!(await isDefinitelyLoggedOut())) {
+			console.log('Could not renew the session; continuing with the existing one until it expires.');
+			return community;
+		}
+		console.log('The existing session expired while renewing it; falling back to a fresh login.');
 	}
 
 	// Default: log in by QR code. This never reads STEAM_USERNAME / STEAM_PASSWORD from .env, so those can
